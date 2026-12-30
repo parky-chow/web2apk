@@ -43,7 +43,7 @@ public class MainActivity extends Activity {
 
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
-        settings.setDomStorageEnabled(true); // 开启本地存储，防止 Vue/React 等现代网页白屏
+        settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
         settings.setAllowFileAccess(true);
         settings.setSupportZoom(true);
@@ -57,13 +57,19 @@ public class MainActivity extends Activity {
 
         webView.addJavascriptInterface(new BlobDownloadBridge(), "AndroidBlobDownloader");
 
-        // 1. 拦截特殊协议（支持微信/支付宝H5支付、拨号等）与内部网页跳转
+        // 1. 拦截特殊协议与注入 Blob 捕获脚本
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                injectBlobHook(view);
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 String url = request.getUrl().toString();
                 if (url.startsWith("http://") || url.startsWith("https://")) {
-                    return false; // 正常网页在 App 内打开
+                    return false;
                 }
                 try {
                     Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
@@ -93,34 +99,12 @@ public class MainActivity extends Activity {
             }
         });
 
-        // 3. 支持网页内点击下载链接（blob 走 JS 桥接落盘并带错误回传，直链走 DownloadManager + 外部浏览器兜底）
+        // 3. 普通直链走 DownloadManager；blob 走外部浏览器兜底（正常情况下已被 Hook 提前接管）
         webView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
             if (url == null || url.isEmpty()) return;
 
             if (url.startsWith("blob:")) {
-                String suggestedName = URLUtil.guessFileName(url, contentDisposition, mimetype);
-                String safeMime = (mimetype == null) ? "" : mimetype;
-                String js = "(function() {" +
-                        "try {" +
-                        "  fetch('" + escapeJs(url) + "')" +
-                        "    .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.blob(); })" +
-                        "    .then(function(blob) {" +
-                        "      var reader = new FileReader();" +
-                        "      reader.onloadend = function() {" +
-                        "        var res = reader.result || '';" +
-                        "        var idx = res.indexOf(',');" +
-                        "        var base64 = idx >= 0 ? res.slice(idx + 1) : '';" +
-                        "        if (!base64) { AndroidBlobDownloader.onError('empty base64'); return; }" +
-                        "        AndroidBlobDownloader.saveBase64(base64, '" + escapeJs(suggestedName) + "', blob.type || '" + escapeJs(safeMime) + "');" +
-                        "      };" +
-                        "      reader.onerror = function() { AndroidBlobDownloader.onError('FileReader error'); };" +
-                        "      reader.readAsDataURL(blob);" +
-                        "    })" +
-                        "    .catch(function(err) { AndroidBlobDownloader.onError(String(err)); });" +
-                        "} catch (e) { AndroidBlobDownloader.onError(String(e)); }" +
-                        "})();";
-                webView.evaluateJavascript(js, null);
-                Toast.makeText(this, "正在处理下载...", Toast.LENGTH_SHORT).show();
+                openInExternalBrowser(url);
                 return;
             }
 
@@ -145,14 +129,48 @@ public class MainActivity extends Activity {
                     Toast.makeText(this, "开始下载：" + fileName, Toast.LENGTH_SHORT).show();
                     return;
                 }
-            } catch (Exception e) {
-                Toast.makeText(this, "系统下载器不可用，尝试外部打开", Toast.LENGTH_SHORT).show();
+            } catch (Exception ignored) {
             }
 
             openInExternalBrowser(url);
         });
 
         webView.loadUrl(TARGET_URL);
+    }
+
+    private void injectBlobHook(WebView view) {
+        String js = "(function() {" +
+                "if (window.__blobHookInstalled) return;" +
+                "window.__blobHookInstalled = true;" +
+                "const blobMap = new Map();" +
+                "const origCreate = URL.createObjectURL;" +
+                "URL.createObjectURL = function(obj) {" +
+                "  const u = origCreate.apply(this, arguments);" +
+                "  try { if (obj instanceof Blob) blobMap.set(u, obj); } catch (e) {}" +
+                "  return u;" +
+                "};" +
+                "const origClick = HTMLAnchorElement.prototype.click;" +
+                "HTMLAnchorElement.prototype.click = function() {" +
+                "  const href = this.href || '';" +
+                "  const fname = this.download || 'download.bin';" +
+                "  if (href.startsWith('blob:') && blobMap.has(href)) {" +
+                "    const blob = blobMap.get(href);" +
+                "    const reader = new FileReader();" +
+                "    reader.onloadend = function() {" +
+                "      const res = reader.result || '';" +
+                "      const idx = res.indexOf(',');" +
+                "      const b64 = idx >= 0 ? res.slice(idx + 1) : '';" +
+                "      if (b64 && window.AndroidBlobDownloader) {" +
+                "        AndroidBlobDownloader.saveBase64(b64, fname, blob.type || 'application/octet-stream');" +
+                "      }" +
+                "    };" +
+                "    reader.readAsDataURL(blob);" +
+                "    return;" +
+                "  }" +
+                "  return origClick.apply(this, arguments);" +
+                "};" +
+                "})();";
+        view.evaluateJavascript(js, null);
     }
 
     private void openInExternalBrowser(String url) {
@@ -162,11 +180,6 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             Toast.makeText(this, "无法处理该下载链接", Toast.LENGTH_SHORT).show();
         }
-    }
-
-    private String escapeJs(String s) {
-        if (s == null) return "";
-        return s.replace("\\", "\\\\").replace("'", "\\'");
     }
 
     private class BlobDownloadBridge {
@@ -229,7 +242,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    // 4. 拦截手机物理返回键：优先网页后退，到底后才退出 App
     @Override
     public void onBackPressed() {
         if (webView != null && webView.canGoBack()) {
