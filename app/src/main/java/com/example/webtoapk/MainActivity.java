@@ -93,24 +93,31 @@ public class MainActivity extends Activity {
             }
         });
 
-        // 3. 支持网页内点击下载链接（blob 走 JS 桥接落盘，直链走 DownloadManager + 外部浏览器兜底）
+        // 3. 支持网页内点击下载链接（blob 走 JS 桥接落盘并带错误回传，直链走 DownloadManager + 外部浏览器兜底）
         webView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
             if (url == null || url.isEmpty()) return;
 
             if (url.startsWith("blob:")) {
                 String suggestedName = URLUtil.guessFileName(url, contentDisposition, mimetype);
+                String safeMime = (mimetype == null) ? "" : mimetype;
                 String js = "(function() {" +
-                        "fetch('" + escapeJs(url) + "')" +
-                        ".then(r => r.blob())" +
-                        ".then(blob => {" +
-                        "  const reader = new FileReader();" +
-                        "  reader.onloadend = function() {" +
-                        "    const base64 = reader.result.split(',')[1] || '';" +
-                        "    AndroidBlobDownloader.saveBase64(base64, '" + escapeJs(suggestedName) + "', blob.type || '" + escapeJs(mimetype) + "');" +
-                        "  };" +
-                        "  reader.readAsDataURL(blob);" +
-                        "})" +
-                        ".catch(() => {});" +
+                        "try {" +
+                        "  fetch('" + escapeJs(url) + "')" +
+                        "    .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.blob(); })" +
+                        "    .then(function(blob) {" +
+                        "      var reader = new FileReader();" +
+                        "      reader.onloadend = function() {" +
+                        "        var res = reader.result || '';" +
+                        "        var idx = res.indexOf(',');" +
+                        "        var base64 = idx >= 0 ? res.slice(idx + 1) : '';" +
+                        "        if (!base64) { AndroidBlobDownloader.onError('empty base64'); return; }" +
+                        "        AndroidBlobDownloader.saveBase64(base64, '" + escapeJs(suggestedName) + "', blob.type || '" + escapeJs(safeMime) + "');" +
+                        "      };" +
+                        "      reader.onerror = function() { AndroidBlobDownloader.onError('FileReader error'); };" +
+                        "      reader.readAsDataURL(blob);" +
+                        "    })" +
+                        "    .catch(function(err) { AndroidBlobDownloader.onError(String(err)); });" +
+                        "} catch (e) { AndroidBlobDownloader.onError(String(e)); }" +
                         "})();";
                 webView.evaluateJavascript(js, null);
                 Toast.makeText(this, "正在处理下载...", Toast.LENGTH_SHORT).show();
@@ -138,7 +145,8 @@ public class MainActivity extends Activity {
                     Toast.makeText(this, "开始下载：" + fileName, Toast.LENGTH_SHORT).show();
                     return;
                 }
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                Toast.makeText(this, "系统下载器不可用，尝试外部打开", Toast.LENGTH_SHORT).show();
             }
 
             openInExternalBrowser(url);
@@ -163,12 +171,25 @@ public class MainActivity extends Activity {
 
     private class BlobDownloadBridge {
         @JavascriptInterface
+        public void onError(String message) {
+            runOnUiThread(() -> Toast.makeText(MainActivity.this, "下载失败：" + message, Toast.LENGTH_LONG).show());
+        }
+
+        @JavascriptInterface
         public void saveBase64(String base64Data, String fileName, String mimeType) {
             runOnUiThread(() -> {
+                if (base64Data == null || base64Data.isEmpty()) {
+                    Toast.makeText(MainActivity.this, "导出数据为空，无法保存", Toast.LENGTH_SHORT).show();
+                    return;
+                }
                 try {
                     byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
-                    String safeName = (fileName == null || fileName.trim().isEmpty()) ? "download.bin" : fileName.replaceAll("[\\\\/:*?\"<>|]", "_");
-                    String effectiveMime = (mimeType == null || mimeType.trim().isEmpty()) ? "application/octet-stream" : mimeType;
+                    String safeName = (fileName == null || fileName.trim().isEmpty())
+                            ? "download.bin"
+                            : fileName.replaceAll("[\\\\/:*?\"<>|]", "_");
+                    String effectiveMime = (mimeType == null || mimeType.trim().isEmpty())
+                            ? "application/octet-stream"
+                            : mimeType;
 
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         ContentValues values = new ContentValues();
