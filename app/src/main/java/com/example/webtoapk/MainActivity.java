@@ -46,6 +46,7 @@ public class MainActivity extends Activity {
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
         settings.setAllowFileAccess(true);
+        settings.setAllowContentAccess(true);
         settings.setSupportZoom(true);
         settings.setBuiltInZoomControls(true);
         settings.setDisplayZoomControls(false);
@@ -80,19 +81,24 @@ public class MainActivity extends Activity {
             }
         });
 
-        // 2. 支持网页内 <input type="file"> 上传图片/相册文件
+        // 2. 支持网页内 <input type="file"> 上传图片/相册/文件
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
-            public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> filePathCallback, FileChooserParams fileChooserParams) {
+            public boolean onShowFileChooser(WebView webView,
+                                             ValueCallback<Uri[]> filePathCallback,
+                                             FileChooserParams fileChooserParams) {
                 if (uploadMessage != null) {
                     uploadMessage.onReceiveValue(null);
+                    uploadMessage = null;
                 }
                 uploadMessage = filePathCallback;
-                Intent intent = fileChooserParams.createIntent();
+
+                Intent intent = buildFileChooserIntent(fileChooserParams);
                 try {
                     startActivityForResult(intent, FILECHOOSER_RESULTCODE);
                 } catch (Exception e) {
-                    uploadMessage = null;
+                    clearUploadMessage();
+                    Toast.makeText(MainActivity.this, "无法打开文件选择器", Toast.LENGTH_SHORT).show();
                     return false;
                 }
                 return true;
@@ -136,6 +142,53 @@ public class MainActivity extends Activity {
         });
 
         webView.loadUrl(TARGET_URL);
+    }
+
+    private Intent buildFileChooserIntent(FileChooserParams params) {
+        Intent contentIntent = new Intent(Intent.ACTION_GET_CONTENT);
+        contentIntent.addCategory(Intent.CATEGORY_OPENABLE);
+
+        String[] acceptTypes = (params != null) ? params.getAcceptTypes() : null;
+        String mimeType = "*/*";
+        if (acceptTypes != null && acceptTypes.length > 0) {
+            StringBuilder sb = new StringBuilder();
+            for (String t : acceptTypes) {
+                if (t != null && !t.trim().isEmpty()) {
+                    if (sb.length() > 0) sb.append(",");
+                    sb.append(t.trim());
+                }
+            }
+            if (sb.length() > 0) {
+                mimeType = sb.toString();
+            }
+        }
+        contentIntent.setType(mimeType.contains(",") ? "*/*" : mimeType);
+
+        if (params != null && params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
+            contentIntent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        }
+
+        Intent chooser = Intent.createChooser(contentIntent, "选择文件");
+        if (params != null) {
+            try {
+                Intent systemIntent = params.createIntent();
+                if (systemIntent != null && systemIntent.resolveActivity(getPackageManager()) != null) {
+                    chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, new Intent[]{systemIntent});
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return chooser;
+    }
+
+    private void clearUploadMessage() {
+        if (uploadMessage != null) {
+            try {
+                uploadMessage.onReceiveValue(null);
+            } catch (Exception ignored) {
+            }
+            uploadMessage = null;
+        }
     }
 
     private void injectBlobHook(WebView view) {
@@ -235,9 +288,28 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent intent) {
+        super.onActivityResult(requestCode, resultCode, intent);
         if (requestCode == FILECHOOSER_RESULTCODE) {
             if (uploadMessage == null) return;
-            uploadMessage.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, intent));
+
+            Uri[] results = null;
+            if (resultCode == RESULT_OK && intent != null) {
+                String dataString = intent.getDataString();
+                if (dataString != null) {
+                    results = new Uri[]{Uri.parse(dataString)};
+                } else if (intent.getClipData() != null) {
+                    int count = intent.getClipData().getItemCount();
+                    results = new Uri[count];
+                    for (int i = 0; i < count; i++) {
+                        results[i] = intent.getClipData().getItemAt(i).getUri();
+                    }
+                }
+                if (results == null) {
+                    results = WebChromeClient.FileChooserParams.parseResult(resultCode, intent);
+                }
+            }
+
+            uploadMessage.onReceiveValue(results);
             uploadMessage = null;
         }
     }
@@ -247,6 +319,7 @@ public class MainActivity extends Activity {
         if (webView != null && webView.canGoBack()) {
             webView.goBack();
         } else {
+            clearUploadMessage();
             super.onBackPressed();
         }
     }
