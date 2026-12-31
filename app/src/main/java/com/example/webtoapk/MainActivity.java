@@ -87,10 +87,7 @@ public class MainActivity extends Activity {
             public boolean onShowFileChooser(WebView webView,
                                              ValueCallback<Uri[]> filePathCallback,
                                              FileChooserParams fileChooserParams) {
-                if (uploadMessage != null) {
-                    uploadMessage.onReceiveValue(null);
-                    uploadMessage = null;
-                }
+                clearUploadMessage();
                 uploadMessage = filePathCallback;
 
                 Intent intent = buildFileChooserIntent(fileChooserParams);
@@ -144,7 +141,7 @@ public class MainActivity extends Activity {
         webView.loadUrl(TARGET_URL);
     }
 
-    private Intent buildFileChooserIntent(FileChooserParams params) {
+    private Intent buildFileChooserIntent(WebChromeClient.FileChooserParams params) {
         Intent contentIntent = new Intent(Intent.ACTION_GET_CONTENT);
         contentIntent.addCategory(Intent.CATEGORY_OPENABLE);
 
@@ -164,7 +161,7 @@ public class MainActivity extends Activity {
         }
         contentIntent.setType(mimeType.contains(",") ? "*/*" : mimeType);
 
-        if (params != null && params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
+        if (params != null && params.getMode() == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) {
             contentIntent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         }
 
